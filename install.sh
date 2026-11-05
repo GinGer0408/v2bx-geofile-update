@@ -10,14 +10,17 @@ export LC_TIME=C
 # 任一文件下载失败或校验失败时，都不会修改当前正在使用的文件。
 
 V2BX_DIR=${V2BX_DIR:-/etc/V2bX}
-V2BX_SERVICE=${V2BX_SERVICE:-V2bX.service}
+V2BX_SERVICE=${V2BX_SERVICE:-}
 UPDATER_PATH=${V2BX_GEO_UPDATER:-/usr/local/sbin/v2bx-update-geo}
 MANAGER_PATH=${V2BX_GEO_MANAGER:-/usr/local/bin/v2bx-geo}
 BACKUP_DIR=${V2BX_GEO_BACKUP_DIR:-/var/backups/V2bX-geo}
 STATE_DIR=${V2BX_GEO_STATE_DIR:-/var/lib/v2bx-geo}
 UNIT_DIR=${V2BX_GEO_UNIT_DIR:-/etc/systemd/system}
+CRONTAB_PATH=${V2BX_GEO_CRONTAB:-/etc/crontabs/root}
+INIT_SYSTEM=${V2BX_GEO_INIT:-}
+CRON_MARK='# v2bx-geo-update'
 SCRIPT_URL='https://raw.githubusercontent.com/GinGer0408/v2bx-geofile-update/main/install.sh'
-VERSION='1.4.1'
+VERSION='1.5.0'
 GEOIP_URL='https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat'
 
 log() {
@@ -28,13 +31,167 @@ log() {
     printf '%s\n' "${line}" >>"${STATE_DIR}/update.log" || printf '警告：无法写入更新日志。\n' >&2
   fi
   if command -v logger >/dev/null 2>&1; then
-    logger -t v2bx-geo -- "$*" || true
+    logger -t v2bx-geo -- "$*" 2>/dev/null || true
   fi
 }
 
 fail() {
   log "错误：$*"
   exit 1
+}
+
+# 自动识别服务管理器：Debian 等使用 systemd，Alpine 使用 OpenRC。
+# V2BX_GEO_INIT 可显式指定 systemd 或 openrc（主要用于测试）。
+detect_init() {
+  case ${INIT_SYSTEM} in
+    systemd|openrc) ;;
+    '')
+      if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+        INIT_SYSTEM=systemd
+      elif command -v rc-service >/dev/null 2>&1 && [[ -d /run/openrc ]]; then
+        INIT_SYSTEM=openrc
+      else
+        INIT_SYSTEM=none
+      fi
+      ;;
+    *) INIT_SYSTEM=invalid ;;
+  esac
+  if [[ -z ${V2BX_SERVICE} ]]; then
+    if [[ ${INIT_SYSTEM} == openrc ]]; then
+      V2BX_SERVICE=V2bX
+      # 兼容少数使用小写服务名的部署。
+      if ! rc-service -e V2bX >/dev/null 2>&1 && rc-service -e v2bx >/dev/null 2>&1; then
+        V2BX_SERVICE=v2bx
+      fi
+    else
+      V2BX_SERVICE=V2bX.service
+    fi
+  elif [[ ${INIT_SYSTEM} == openrc ]]; then
+    V2BX_SERVICE=${V2BX_SERVICE%.service}
+  fi
+}
+
+require_init() {
+  case ${INIT_SYSTEM} in
+    systemd|openrc) return 0 ;;
+    invalid) fail 'V2BX_GEO_INIT 只能是 systemd 或 openrc。' ;;
+    *)
+      if command -v systemctl >/dev/null 2>&1; then
+        fail 'systemd 当前未运行，无法安装定时任务。'
+      elif command -v rc-service >/dev/null 2>&1; then
+        fail 'OpenRC 当前未运行，无法安装定时任务。'
+      fi
+      fail '未识别到 systemd 或 OpenRC；本脚本支持 Debian/Ubuntu 等 systemd 系统和 Alpine（OpenRC）。'
+      ;;
+  esac
+}
+
+init_label() {
+  case ${INIT_SYSTEM} in
+    systemd) echo 'systemd' ;;
+    openrc) echo 'OpenRC（Alpine）' ;;
+    *) echo '未识别' ;;
+  esac
+}
+
+service_active() {
+  case ${INIT_SYSTEM} in
+    systemd) systemctl is-active --quiet "$1" ;;
+    openrc) rc-service "$1" status >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+service_enabled() {
+  case ${INIT_SYSTEM} in
+    systemd) systemctl is-enabled --quiet "$1" ;;
+    openrc)
+      rc-update show 2>/dev/null | awk -F'|' -v name="$1" '
+        { svc = $1; gsub(/[[:space:]]/, "", svc); lvl = $2; gsub(/[[:space:]]/, "", lvl) }
+        svc == name && lvl != "" { found = 1 }
+        END { exit !found }'
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# OpenRC 由当前进程派生服务：关闭管理锁 fd 9，避免 V2bX/crond 继承后长期占用锁。
+service_restart() {
+  case ${INIT_SYSTEM} in
+    systemd) systemctl restart "$1" ;;
+    openrc) rc-service "$1" restart 9>&- ;;
+    *) return 1 ;;
+  esac
+}
+
+# 定时任务：systemd 使用 timer；OpenRC 使用 crond 每 5 分钟检查一次是否到达北京时间 04:00。
+schedule_installed() {
+  if [[ ${INIT_SYSTEM} == openrc ]]; then
+    [[ -f ${CRONTAB_PATH} ]] && grep -qF -- "${CRON_MARK}" "${CRONTAB_PATH}"
+  else
+    [[ -f ${UNIT_DIR}/v2bx-geo-update.timer ]]
+  fi
+}
+
+schedule_active() {
+  if [[ ${INIT_SYSTEM} == openrc ]]; then
+    schedule_installed && service_active crond
+  else
+    systemctl is-active --quiet v2bx-geo-update.timer
+  fi
+}
+
+schedule_enabled() {
+  if [[ ${INIT_SYSTEM} == openrc ]]; then
+    schedule_installed && service_enabled crond
+  else
+    systemctl is-enabled --quiet v2bx-geo-update.timer
+  fi
+}
+
+# 北京时间固定 UTC+8、无夏令时，直接按秒计算最近一次应执行的 04:00。
+scheduled_due() {
+  local now=$1 due
+  due=$(( (now + 28800) / 86400 * 86400 - 28800 + 14400 ))
+  (( now >= due )) || due=$(( due - 86400 ))
+  printf '%s\n' "${due}"
+}
+
+read_schedule_stamp() {
+  local value=0
+  if [[ -f ${STATE_DIR}/scheduled ]]; then
+    read -r value <"${STATE_DIR}/scheduled" || true
+  fi
+  [[ ${value} =~ ^[0-9]+$ ]] || value=0
+  printf '%s\n' "${value}"
+}
+
+write_schedule_stamp() {
+  local tmp
+  install -d -m 0700 "${STATE_DIR}" || return 1
+  tmp=$(mktemp "${STATE_DIR}/.scheduled.XXXXXX") || return 1
+  if printf '%s\n' "$1" >"${tmp}" && mv -f "${tmp}" "${STATE_DIR}/scheduled"; then
+    return 0
+  fi
+  rm -f "${tmp}"
+  return 1
+}
+
+next_schedule_time() {
+  local now due
+  if [[ ${INIT_SYSTEM} == openrc ]]; then
+    schedule_installed || return 1
+    now=$(date +%s)
+    due=$(scheduled_due "${now}")
+    if (( $(read_schedule_stamp) < due )); then
+      # 错过的任务会在下一次 cron 检查（5 分钟内）补执行。
+      printf '%s\n' $(( (now / 300 + 1) * 300 ))
+    else
+      printf '%s\n' $(( due + 86400 ))
+    fi
+  else
+    LC_ALL=C systemctl show v2bx-geo-update.timer -p NextElapseUSecRealtime --value 2>/dev/null
+  fi
 }
 
 require_root() {
@@ -49,7 +206,7 @@ usage() {
 V2bX Geo 文件管理脚本
 
 用法：
-  一键安装：bash install.sh
+  一键安装：bash install.sh（自动识别 systemd 或 Alpine OpenRC）
   交互菜单：v2bx-geo
   安装：    v2bx-geo install
   立即更新：v2bx-geo update
@@ -125,18 +282,20 @@ prepare_state() {
 
 restart_v2bx() {
   local check
-  systemctl restart "${V2BX_SERVICE}" || return 1
-  # Type=simple 的 restart 成功不代表初始化成功，观察短时间内的退出。
+  service_restart "${V2BX_SERVICE}" || return 1
+  # restart 成功不代表初始化成功，观察短时间内的退出。
   for ((check=0; check<3; check++)); do
     sleep 1
-    systemctl is-active --quiet "${V2BX_SERVICE}" || return 1
+    service_active "${V2BX_SERVICE}" || return 1
   done
 }
 
 install_dependencies() {
-  command -v systemctl >/dev/null 2>&1 || fail '未找到 systemctl；本脚本仅支持 systemd。'
-  [[ -d /run/systemd/system ]] || fail 'systemd 当前未运行，无法安装定时任务。'
-  [[ -f /usr/share/zoneinfo/Asia/Shanghai ]] || fail '缺少 Asia/Shanghai 时区数据，请安装 tzdata。'
+  require_init
+  if [[ ${INIT_SYSTEM} == systemd ]]; then
+    # systemd timer 按 Asia/Shanghai 调度；OpenRC 模式自行按 UTC+8 计算，不依赖 tzdata。
+    [[ -f /usr/share/zoneinfo/Asia/Shanghai ]] || fail '缺少 Asia/Shanghai 时区数据，请安装 tzdata。'
+  fi
   if ! command -v curl >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then
       apt-get update -y
@@ -153,7 +312,6 @@ install_dependencies() {
   fi
 
   command -v curl >/dev/null 2>&1 || fail 'curl 安装失败。'
-  command -v systemctl >/dev/null 2>&1 || fail '未找到 systemctl；原版 V2bX 需要 systemd 服务。'
   command -v flock >/dev/null 2>&1 || fail '缺少 flock，请安装 util-linux。'
   command -v sha256sum >/dev/null 2>&1 || fail '缺少 sha256sum，请安装 coreutils。'
 }
@@ -233,7 +391,7 @@ resolve_release() {
 
 update_geo() (
   acquire_lock "${1:-}" || return 1
-  if [[ ${1:-} == wait && ! -f ${UNIT_DIR}/v2bx-geo-update.timer ]]; then
+  if [[ ${1:-} == wait ]] && ! schedule_installed; then
     log '定时任务已卸载，跳过等待中的更新。'
     return 0
   fi
@@ -262,7 +420,7 @@ update_geo_locked() (
 
   [[ -d ${V2BX_DIR} ]] || fail "V2bX 配置目录不存在：${V2BX_DIR}"
   command -v curl >/dev/null 2>&1 || fail 'curl 未安装'
-  command -v systemctl >/dev/null 2>&1 || fail 'systemctl 未安装'
+  require_init
   command -v flock >/dev/null 2>&1 || fail 'flock 未安装，请安装 util-linux'
   command -v sha256sum >/dev/null 2>&1 || fail 'sha256sum 未安装，请安装 coreutils'
 
@@ -402,7 +560,7 @@ update_geo_locked() (
     return 1
   fi
 
-  if systemctl is-active --quiet "${V2BX_SERVICE}"; then
+  if service_active "${V2BX_SERVICE}"; then
     restart_attempted=1
     if ! restart_v2bx; then
       return 1
@@ -503,6 +661,7 @@ install_script_pair() (
 )
 
 service_needs_migration() {
+  [[ ${INIT_SYSTEM} == systemd && -f ${UNIT_DIR}/v2bx-geo-update.service ]] || return 1
   grep -Eq '^[[:space:]]*ExecStart=.*[[:space:]]--update[[:space:]]*$' \
     "${UNIT_DIR}/v2bx-geo-update.service"
 }
@@ -511,6 +670,12 @@ service_needs_migration() {
 upgrade_installation() (
   local candidate=${1:-} migration_dir
   local service_path=${UNIT_DIR}/v2bx-geo-update.service
+  if [[ ${INIT_SYSTEM} == openrc ]]; then
+    # OpenRC 的 cron 条目只调用脚本路径，不需要迁移。
+    schedule_installed || log '警告：crontab 中没有 Geo 定时任务，可在菜单中选择“重载自动更新任务”。'
+    [[ -z ${candidate} ]] || install_script_pair "${candidate}" || return 1
+    return 0
+  fi
   [[ -f ${service_path} && ! -L ${service_path} ]] || fail '更新服务配置缺失或不是普通文件，请检查安装。'
   if service_needs_migration; then
     [[ $(grep -Ec '^[[:space:]]*ExecStart=' "${service_path}") -eq 1 ]] || fail '服务包含自定义多条 ExecStart，无法自动迁移。'
@@ -576,14 +741,99 @@ self_update() (
 
 uninstall_geo() (
   require_root
+  require_init
   acquire_lock || return 1
   # 与更新和自更新共用锁，不删除正在使用的脚本。
-  systemctl disable --now v2bx-geo-update.timer || return 1
-  rm -f "${UNIT_DIR}/v2bx-geo-update.service" \
-    "${UNIT_DIR}/v2bx-geo-update.timer" \
-    "${UPDATER_PATH}" "${MANAGER_PATH}" || return 1
-  systemctl daemon-reload || return 1
+  if [[ ${INIT_SYSTEM} == openrc ]]; then
+    # 只删除本脚本的 cron 条目；crond 可能还有其他任务，保持运行。
+    if [[ -f ${CRONTAB_PATH} ]]; then
+      crontab_set_entry '' || return 1
+    fi
+    rm -f "${UPDATER_PATH}" "${MANAGER_PATH}" "${STATE_DIR}/scheduled" || return 1
+  else
+    systemctl disable --now v2bx-geo-update.timer || return 1
+    rm -f "${UNIT_DIR}/v2bx-geo-update.service" \
+      "${UNIT_DIR}/v2bx-geo-update.timer" \
+      "${UPDATER_PATH}" "${MANAGER_PATH}" || return 1
+    systemctl daemon-reload || return 1
+  fi
   echo "已卸载 Geo 自动更新任务；备份 ${BACKUP_DIR} 和执行记录 ${STATE_DIR} 已保留。"
+)
+
+# 单引号转义，供 cron 通过 /bin/sh 执行。
+sh_quote() {
+  local value=${1//\'/\'\\\'\'}
+  printf "'%s'" "${value}"
+}
+
+cron_entry() {
+  local command='env' setting line
+  for setting in \
+    "V2BX_GEO_INIT=openrc" \
+    "V2BX_DIR=${V2BX_DIR}" "V2BX_SERVICE=${V2BX_SERVICE}" \
+    "V2BX_GEO_BACKUP_DIR=${BACKUP_DIR}" "V2BX_GEO_STATE_DIR=${STATE_DIR}" \
+    "V2BX_GEO_UPDATER=${UPDATER_PATH}" "V2BX_GEO_MANAGER=${MANAGER_PATH}" \
+    "V2BX_GEO_CRONTAB=${CRONTAB_PATH}"; do
+    command+=" $(sh_quote "${setting}")"
+  done
+  line="*/5 * * * * ${command} $(sh_quote "${UPDATER_PATH}") --cron-tick >/dev/null 2>&1 ${CRON_MARK}"
+  if [[ ${line} == *%* || ${line} == *$'\n'* || ${line} == *$'\r'* ]]; then
+    log '错误：路径或服务名包含 % 或换行，无法写入 crontab。'
+    return 1
+  fi
+  printf '%s\n' "${line}"
+}
+
+# 替换（参数非空）或删除（参数为空）本脚本的 cron 条目，保留其他任务。
+crontab_set_entry() (
+  local entry=${1:-} dir tmp code
+  dir=$(dirname -- "${CRONTAB_PATH}")
+  [[ ! -L ${CRONTAB_PATH} && ( ! -e ${CRONTAB_PATH} || -f ${CRONTAB_PATH} ) ]] ||
+    fail "crontab 不是普通文件：${CRONTAB_PATH}"
+  install -d -m 0755 "${dir}" || return 1
+  tmp=$(mktemp "${dir}/.v2bx-geo.XXXXXX") || return 1
+  trap 'rm -f "${tmp}"' EXIT
+  if [[ -f ${CRONTAB_PATH} ]]; then
+    cp -p -- "${CRONTAB_PATH}" "${tmp}" || return 1
+    code=0
+    grep -vF -- "${CRON_MARK}" "${CRONTAB_PATH}" >"${tmp}" || code=$?
+    [[ ${code} -le 1 ]] || return 1
+  else
+    chmod 0600 "${tmp}" || return 1
+  fi
+  if [[ -n ${entry} ]]; then
+    printf '%s\n' "${entry}" >>"${tmp}" || return 1
+  fi
+  mv -f "${tmp}" "${CRONTAB_PATH}" || return 1
+  # busybox/dcron 的 crond 通过 cron.update 立即重新读取指定用户的 crontab。
+  printf '%s\n' "$(basename -- "${CRONTAB_PATH}")" >>"${dir}/cron.update" 2>/dev/null || true
+)
+
+ensure_crond() {
+  if ! rc-service -e crond >/dev/null 2>&1; then
+    if command -v apk >/dev/null 2>&1; then
+      log '未找到 crond 服务，正在安装 busybox-openrc...'
+      apk add --no-cache busybox-openrc || fail 'busybox-openrc 安装失败，无法创建定时任务。'
+    fi
+    rc-service -e crond >/dev/null 2>&1 || fail '未找到 crond 服务，请先安装 cron（Alpine：apk add busybox-openrc）。'
+  fi
+  if ! service_enabled crond; then
+    rc-update add crond default || fail '无法将 crond 加入开机启动。'
+  fi
+  if ! service_active crond; then
+    rc-service crond start 9>&- || fail 'crond 启动失败，定时任务不会运行。'
+  fi
+}
+
+# OpenRC 模式由 cron 每 5 分钟调用：到达或错过当天北京时间 04:00 时执行一次（等同 Persistent=true）。
+cron_tick() (
+  local now due
+  now=$(date +%s)
+  due=$(scheduled_due "${now}")
+  (( $(read_schedule_stamp) < due )) || return 0
+  # 先记录本轮已触发，失败也等下一天，与 systemd timer 行为一致；后续 tick 不会重复排队。
+  write_schedule_stamp "${now}" || return 1
+  update_geo wait
 )
 
 show_version() {
@@ -601,23 +851,23 @@ show_status() {
   local next_time=''
   local last_time=''
 
-  if systemctl is-active --quiet v2bx-geo-update.timer; then
+  if schedule_active; then
     timer_state='运行中'
   fi
-  if systemctl is-enabled --quiet v2bx-geo-update.timer; then
+  if schedule_enabled; then
     timer_enabled='是'
   fi
-  if systemctl is-active --quiet "${V2BX_SERVICE}"; then
+  if service_active "${V2BX_SERVICE}"; then
     v2bx_state='已运行'
   fi
-  if systemctl is-enabled --quiet "${V2BX_SERVICE}"; then
+  if service_enabled "${V2BX_SERVICE}"; then
     v2bx_enabled='是'
   fi
 
-  next_time=$(LC_ALL=C systemctl show v2bx-geo-update.timer -p NextElapseUSecRealtime --value 2>/dev/null || true)
+  next_time=$(next_schedule_time || true)
   load_state
   last_time=$(format_time "${last_attempt}" || true)
-  if [[ -z ${last_time} ]]; then
+  if [[ -z ${last_time} && ${INIT_SYSTEM} == systemd ]]; then
     last_time=$(LC_ALL=C systemctl show v2bx-geo-update.timer -p LastTriggerUSec --value 2>/dev/null || true)
     if [[ -z ${last_time} || ${last_time} == 'n/a' ]]; then
       last_time=$(LC_ALL=C systemctl show v2bx-geo-update.service -p ExecMainStartTimestamp --value 2>/dev/null || true)
@@ -629,6 +879,11 @@ show_status() {
   echo
   echo 'V2bX Geo 自动更新状态'
   echo '--------------------------------'
+  echo "服务管理：$(init_label)"
+  if [[ ${INIT_SYSTEM} == openrc ]]; then
+    echo "定时方式：crond（${CRONTAB_PATH}，每 5 分钟检查）"
+  fi
+  echo "V2bX 服务：${V2BX_SERVICE}"
   echo "V2bX 状态：${v2bx_state}"
   echo "V2bX 开机自启：${v2bx_enabled}"
   echo "Geo 定时任务：${timer_state}"
@@ -665,10 +920,10 @@ show_log() {
   echo '--------------------------------'
   if [[ -f ${STATE_DIR}/update.log ]]; then
     tail -n 100 "${STATE_DIR}/update.log"
-  elif command -v journalctl >/dev/null 2>&1; then
+  elif [[ ${INIT_SYSTEM} == systemd ]] && command -v journalctl >/dev/null 2>&1; then
     journalctl -u v2bx-geo-update.service -n 100 --no-pager -o short-iso || true
   else
-    echo '当前系统没有找到日志查看工具 journalctl。'
+    echo '暂无更新日志。'
   fi
 }
 
@@ -700,7 +955,19 @@ show_geo_info() {
 
 reload_timer() (
   require_root
+  require_init
   acquire_lock || return 1
+  if [[ ${INIT_SYSTEM} == openrc ]]; then
+    local entry
+    ensure_crond
+    # 已有条目保留原来的路径设置；缺失时按当前配置重建。
+    if ! schedule_installed; then
+      entry=$(cron_entry) || return 1
+      crontab_set_entry "${entry}" || { echo 'crontab 写入失败。' >&2; return 1; }
+    fi
+    echo 'Geo 自动更新任务已重新加载并启用（crond）。'
+    return 0
+  fi
   if systemctl daemon-reload && systemctl enable --now v2bx-geo-update.timer; then
     echo 'Geo 自动更新任务已重新加载并启用。'
   else
@@ -721,13 +988,13 @@ show_menu() {
     timer_state='未运行'
     v2bx_state='未运行'
     timer_enabled='否'
-    if systemctl is-active --quiet v2bx-geo-update.timer; then
+    if schedule_active; then
       timer_state='运行中'
     fi
-    if systemctl is-active --quiet "${V2BX_SERVICE}"; then
+    if service_active "${V2BX_SERVICE}"; then
       v2bx_state='已运行'
     fi
-    if systemctl is-enabled --quiet v2bx-geo-update.timer; then
+    if schedule_enabled; then
       timer_enabled='是'
     fi
 
@@ -735,6 +1002,7 @@ show_menu() {
     echo "V2bX Geo 文件管理脚本  v${VERSION}"
     echo '--- https://github.com/GinGer0408/v2bx-geofile-update ---'
     echo '--------------------------------'
+    echo "服务管理：$(init_label)"
     echo "V2bX 状态：${v2bx_state}"
     echo "Geo 定时任务：${timer_state}"
     echo "是否开机自启：${timer_enabled}"
@@ -818,6 +1086,10 @@ install_geo() (
   }
 
   acquire_lock
+  if [[ ${INIT_SYSTEM} == openrc ]]; then
+    install_geo_openrc
+    exit $?
+  fi
   install_script_pair "${script_path}"
   install -d -m 0755 "${UNIT_DIR}"
 
@@ -881,6 +1153,33 @@ EOF
   fi
 )
 
+# 调用方持锁。Alpine/OpenRC：脚本 + crond 条目。
+install_geo_openrc() (
+  local entry initial_ok=1
+  if ! rc-service -e "${V2BX_SERVICE}" >/dev/null 2>&1; then
+    log "警告：未找到 OpenRC 服务 ${V2BX_SERVICE}，Geo 文件更新后将无法自动重启 V2bX；可用 V2BX_SERVICE 指定服务名后重新安装。"
+  fi
+  entry=$(cron_entry) || return 1
+  ensure_crond
+  install_script_pair "${script_path}" || return 1
+  # 安装全程持锁，首次检查直接复用锁；写入 cron 条目后退出时再释放。
+  update_geo_locked || initial_ok=0
+  write_schedule_stamp "$(date +%s)" || return 1
+  crontab_set_entry "${entry}" || fail "无法写入 ${CRONTAB_PATH}。"
+
+  echo
+  echo '安装完成（OpenRC / crond）。'
+  echo '更新时间：每天北京时间凌晨 4:00（错过时开机后 5 分钟内补执行）。'
+  echo "管理命令：${MANAGER_PATH}（直接运行可打开中文管理菜单）"
+  echo '失败容灾：下载失败或校验失败时，继续使用原有 Geo 文件，不切换其他源。'
+  if [[ ${initial_ok} -eq 0 ]]; then
+    echo '注意：定时任务已安装，但首次更新失败；请查看 v2bx-geo log 并重试。' >&2
+    return 1
+  fi
+)
+
+detect_init
+
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
   return 0
 fi
@@ -912,6 +1211,11 @@ case "${action}" in
   --scheduled-update)
     require_root
     update_geo wait
+    exit $?
+    ;;
+  --cron-tick)
+    require_root
+    cron_tick
     exit $?
     ;;
   --update|update)

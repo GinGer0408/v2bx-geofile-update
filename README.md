@@ -1,6 +1,6 @@
 # V2bX Xray Geo 文件自动更新器
 
-为标准 V2bX 安装提供 `geoip.dat` 和 `geosite.dat` 的定期更新。安装后由 systemd timer 自动维护，不修改 V2bX 核心程序。
+为标准 V2bX 安装提供 `geoip.dat` 和 `geosite.dat` 的定期更新。安装时自动识别系统：Debian/Ubuntu 等 systemd 系统使用 systemd timer，Alpine（OpenRC）使用 crond。不修改 V2bX 核心程序。
 
 ## 软件安装
 
@@ -10,9 +10,28 @@
 wget -N https://raw.githubusercontent.com/GinGer0408/v2bx-geofile-update/main/install.sh && bash install.sh
 ```
 
-安装脚本需要以 `root` 身份运行。当前脚本版本为 `1.4.1`。
+安装脚本需要以 `root` 身份运行。当前脚本版本为 `1.5.0`。
 
-适用于 systemd 正在运行、服务名为 `V2bX.service` 的标准 V2bX 部署，不支持 Alpine/OpenRC。依赖 Bash、curl、coreutils（含 sha256sum）、util-linux（含 flock）和 tzdata。安装脚本可自动安装 curl；缺少其他工具时会提示并退出。
+支持两类系统，安装时自动检测，无需选择：
+
+| 系统 | 判定依据 | V2bX 服务 | 定时方式 |
+| --- | --- | --- | --- |
+| Debian/Ubuntu 等 | `/run/systemd/system` 存在 | `V2bX.service` | systemd timer，`Asia/Shanghai` 04:00 |
+| Alpine | OpenRC 正在运行（`rc-service` 可用且存在 `/run/openrc`） | OpenRC 服务 `V2bX`（找不到时尝试 `v2bx`） | busybox crond，每 5 分钟检查是否到达北京时间 04:00 |
+
+依赖 Bash、curl、sha256sum、flock。systemd 系统还需要 tzdata（`Asia/Shanghai`）。Alpine 的 busybox 已自带 sha256sum、flock、crond，不需要 tzdata（北京时间按 UTC+8 直接计算）。安装脚本可自动安装 curl；Alpine 缺少 crond 服务时会自动安装 `busybox-openrc`，并把 crond 加入开机启动后启动。服务名不是默认值时，可用 `V2BX_SERVICE=名称 bash install.sh` 指定。
+
+### Alpine（OpenRC）说明
+
+- Alpine 默认没有 Bash，busybox 的 wget 也不支持 `-N`，请使用：
+
+  ```bash
+  apk add bash && wget -O install.sh https://raw.githubusercontent.com/GinGer0408/v2bx-geofile-update/main/install.sh && bash install.sh
+  ```
+- 定时任务以一行写入 `/etc/crontabs/root`，行尾带 `# v2bx-geo-update` 标记；安装、重载、卸载只增删这一行，不影响其他 cron 任务。
+- cron 每 5 分钟运行一次 `--cron-tick`，只做时间比较；到达当天北京时间 04:00 后才真正检查更新，每天最多一次。关机期间错过时，开机后 5 分钟内补执行，相当于 systemd 的 `Persistent=true`。
+- 重启 V2bX 使用 `rc-service V2bX restart`，之后观察 3 秒 `rc-service V2bX status`；服务原本未运行时不主动启动。
+- 卸载不会停止 crond，因为其他任务可能依赖它。
 
 ## 更新策略
 
@@ -35,7 +54,7 @@ wget -N https://raw.githubusercontent.com/GinGer0408/v2bx-geofile-update/main/in
 安装完成后，直接运行 `v2bx-geo` 即可打开中文管理菜单：
 
 ```text
-V2bX Geo 文件管理脚本  v1.4.1
+V2bX Geo 文件管理脚本  v1.5.0
 
 0. 立即更新 Geo 文件
 1. 查看自动更新状态
@@ -84,7 +103,9 @@ v2bx-geo version
 ```text
 /etc/V2bX/geoip.dat
 /etc/V2bX/geosite.dat
-/etc/systemd/system/v2bx-geo-update.timer
+/etc/systemd/system/v2bx-geo-update.timer   # systemd
+/etc/crontabs/root（# v2bx-geo-update 一行）  # Alpine/OpenRC
+/var/lib/v2bx-geo/scheduled                  # Alpine/OpenRC：最近一次定时触发时间
 /var/backups/V2bX-geo/
 /var/lib/v2bx-geo/status
 /var/lib/v2bx-geo/update.log
@@ -110,7 +131,7 @@ shellcheck -x -P SCRIPTDIR install.sh tests/smoke_upstream.sh
 sudo python3 -m unittest discover -s tests -v
 ```
 
-测试使用临时目录和模拟命令，不修改真实服务或安装路径。以 root 运行可覆盖两项定时更新 CLI 和一项 1.3.0 升级衔接用例；普通用户运行会跳过这三项。生成的 unit 文件由 `systemd-analyze verify` 检查。
+测试使用临时目录和模拟命令（`systemctl`、`rc-service`、`rc-update` 均为模拟），不修改真实服务或安装路径。`UpdaterTests` 覆盖 systemd，`OpenRCTests` 覆盖 Alpine/OpenRC，测试通过 `V2BX_GEO_INIT` 固定模式。以 root 运行可覆盖需要执行已安装脚本的 4 项用例；普通用户运行会跳过它们。生成的 unit 文件由 `systemd-analyze verify` 检查（系统中没有该命令时跳过）。CI 另在 `alpine` 容器中用 busybox 工具运行 `OpenRCTests`。
 
 可选的真实上游下载验证（仅下载到临时目录并校验，不安装任务、不修改现有 Geo 数据）：
 

@@ -2,7 +2,17 @@
 
 交接日期：2026-10-16（北京时间，UTC+8）。
 
-## 本次接手更新（1.4.1）
+## Alpine/OpenRC 支持（1.5.0，2026-11-05）
+
+- 用户在 Alpine 上运行安装时报“未找到 systemctl”，要求 Debian 与 Alpine 都支持并自动检测。
+- `detect_init` 在脚本加载时识别：`/run/systemd/system` + systemctl → systemd；rc-service + `/run/openrc` → openrc；否则 `require_init` 给出中文错误。`V2BX_GEO_INIT` 可覆盖（测试用）。
+- 服务操作统一走 `service_active/service_enabled/service_restart`；定时任务走 `schedule_installed/schedule_active/schedule_enabled/next_schedule_time`。systemd 分支行为与 1.4.1 相同。
+- OpenRC：默认服务 `V2bX`（不存在而 `v2bx` 存在时用小写），传入 `.service` 后缀会去掉。定时 = `/etc/crontabs/root` 中带 `# v2bx-geo-update` 标记的一行 `*/5 … --cron-tick`，环境变量用单引号转义写入，含 `%` 或换行的路径拒绝安装。`cron_tick` 用 `/var/lib/v2bx-geo/scheduled` 记录最近触发时间，按固定 UTC+8 计算最近的 04:00，未触发过才运行 `update_geo wait`（先写时间戳，失败当天不重试，与 timer 一致）。安装时写入当前时间戳，首次定时为下一个 04:00。crontab 用同目录临时文件替换并追加 `cron.update`，让 busybox/dcron 立即重读。
+- **注意：** OpenRC 的 `rc-service start/restart` 由当前进程派生服务，必须带 `9>&-` 关闭管理锁 fd，否则 V2bX/crond 继承 fd 后锁永久被占用。测试 mock 会检测 fd 9 泄漏。
+- 卸载只删 cron 行与脚本，不停止 crond。OpenRC 没有 unit 迁移，`upgrade_installation` 只替换脚本。
+- 验证：65 项单元测试（新增 `OpenRCTests` 18 项）在 Debian 上通过；`OpenRCTests` 在 Alpine 3.22 busybox 上通过；ShellCheck 0.10.0 无告警。另在以 OpenRC 为 PID 1 的 Alpine 3.22 容器中实测：自动安装 curl、首次下载与校验、`rc-service` 重启 V2bX、无进程持有锁、菜单与状态、真实 busybox crond 在 */5 时刻补执行、卸载只删本行。尚未在用户的实际 Alpine VPS 上验收。
+
+## 1.4.1 接手更新
 
 代码已在 1.3.0 基线上升级为 1.4.1；新增行为以本节和当前 README 为准。下文的功能提交与 CI 链接属于此前 1.3.0 发布快照，不代表 1.4.0 的 CI 或部署验收。
 

@@ -31,3 +31,15 @@ jobs:
           bash install.sh version
       - name: Test update transactions and recovery
         run: sudo python3 -m unittest discover -s tests -v
+
+  alpine:
+    name: Alpine OpenRC
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    container: alpine:3.22
+    steps:
+      - name: Install test dependencies
+        run: apk add --no-cache bash python3
+      - uses: actions/checkout@v6
+      - name: Test OpenRC mode with busybox tools
+        run: python3 -m unittest tests.test_updater.OpenRCTests -v

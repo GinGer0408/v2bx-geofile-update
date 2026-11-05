@@ -1,5 +1,6 @@
 """Run isolated updater transactions with real files and mocked external services."""
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
@@ -8,9 +9,13 @@ import unittest
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'install.sh'
+CURRENT = re.search(r"^VERSION='([0-9.]+)'$", SOURCE.read_text(), re.M).group(1)
+NEWER = '9.9.0'
 
 
-class UpdaterTests(unittest.TestCase):
+class Harness(unittest.TestCase):
+    INIT = 'systemd'
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='v2bx-geo-test-')
         self.addCleanup(self.tmp.cleanup)
@@ -26,6 +31,8 @@ class UpdaterTests(unittest.TestCase):
                         V2BX_GEO_UPDATER=str(self.root / 'installed' / 'updater'),
                         V2BX_GEO_MANAGER=str(self.root / 'installed' / 'manager'),
                         V2BX_GEO_UNIT_DIR=str(self.root / 'units'),
+                        V2BX_GEO_CRONTAB=str(self.root / 'crontabs' / 'root'),
+                        V2BX_GEO_INIT=self.INIT,
                         TEST_ROOT=str(self.root), PATH=f'{self.bin}:{os.environ["PATH"]}')
         self.old = {}
         for name in ('geoip.dat', 'geosite.dat'):
@@ -111,8 +118,8 @@ fi
     def state(self):
         return dict(line.split('\t', 1) for line in (self.root / 'state' / 'status').read_text().splitlines())
 
-    def installed_pair(self, version='1.4.1'):
-        old = SOURCE.read_text().replace("VERSION='1.4.1'", f"VERSION='{version}'")
+    def installed_pair(self, version=CURRENT):
+        old = SOURCE.read_text().replace(f"VERSION='{CURRENT}'", f"VERSION='{version}'")
         for key in ('V2BX_GEO_UPDATER', 'V2BX_GEO_MANAGER'):
             path = Path(self.env[key])
             path.parent.mkdir(exist_ok=True)
@@ -124,8 +131,14 @@ fi
         return old
 
     def remote_version(self, version):
-        (self.root / 'remote.sh').write_text(SOURCE.read_text().replace("VERSION='1.4.1'", f"VERSION='{version}'"))
+        (self.root / 'remote.sh').write_text(SOURCE.read_text().replace(f"VERSION='{CURRENT}'", f"VERSION='{version}'"))
 
+    def assert_originals(self):
+        for name, data in self.old.items():
+            self.assertEqual((self.geo / name).read_bytes(), data)
+
+
+class UpdaterTests(Harness):
     def test_status_converts_utc_to_beijing_in_any_timezone(self):
         for zone in ('UTC', 'America/Los_Angeles', 'Asia/Tokyo'):
             with self.subTest(zone=zone):
@@ -204,11 +217,11 @@ fi
 
     def test_self_update_replaces_both_scripts(self):
         self.installed_pair()
-        self.remote_version('1.5.0')
+        self.remote_version(NEWER)
         result = self.run_function('self_update')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for key in ('V2BX_GEO_UPDATER', 'V2BX_GEO_MANAGER'):
-            self.assertIn("VERSION='1.5.0'", Path(self.env[key]).read_text())
+            self.assertIn(f"VERSION='{NEWER}'", Path(self.env[key]).read_text())
         self.assert_originals()
         self.assertFalse(self.calls.exists())
 
@@ -220,7 +233,7 @@ fi
 
     def test_self_update_same_version_no_change(self):
         old = self.installed_pair()
-        self.remote_version('1.4.1')
+        self.remote_version(CURRENT)
         result = self.run_function('self_update')
         self.assertEqual(result.returncode, 0)
         self.assertIn('当前已是最新版本', result.stdout)
@@ -243,7 +256,7 @@ fi
 
     def test_self_update_second_replace_failure_restores_both(self):
         old = self.installed_pair()
-        self.remote_version('1.5.0')
+        self.remote_version(NEWER)
         self.mock('mv', '''#!/bin/sh
 case "$*" in
   *manager.new*)
@@ -269,7 +282,7 @@ exec /usr/bin/mv "$@"
         previous = service.read_text()
         timer = self.root / 'units' / 'v2bx-geo-update.timer'
         timer.write_text('[Timer]\nOnCalendar=weekly\nPersistent=false\n')
-        self.remote_version('1.5.0')
+        self.remote_version(NEWER)
         result = self.run_function('self_update')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(service.read_text(), previous.replace('--update', '--scheduled-update'))
@@ -280,7 +293,7 @@ exec /usr/bin/mv "$@"
     def test_same_version_repairs_pending_migration(self):
         old = self.installed_pair()
         service = self.legacy_service()
-        self.remote_version('1.4.1')
+        self.remote_version(CURRENT)
         result = self.run_function('self_update')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('--scheduled-update', service.read_text())
@@ -291,7 +304,7 @@ exec /usr/bin/mv "$@"
         old = self.installed_pair()
         service = self.legacy_service()
         previous = service.read_text()
-        self.remote_version('1.5.0')
+        self.remote_version(NEWER)
         self.mock('mv', '''#!/bin/sh
 case "$*" in
   *v2bx-geo-update.service.new*)
@@ -312,7 +325,7 @@ exec /usr/bin/mv "$@"
         old = self.installed_pair()
         service = self.legacy_service()
         previous = service.read_text()
-        self.remote_version('1.5.0')
+        self.remote_version(NEWER)
         self.mock('systemctl', '''#!/bin/sh
 echo "$*" >> "$TEST_ROOT/calls"
 if [ ! -f "$TEST_ROOT/reload-failed" ]; then
@@ -331,7 +344,7 @@ fi
         old = self.installed_pair()
         service = self.root / 'units' / 'v2bx-geo-update.service'
         service.write_text('[Service]\nExecStart=/custom/command --custom\n')
-        self.remote_version('1.5.0')
+        self.remote_version(NEWER)
         result = self.run_function('self_update')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(Path(self.env['V2BX_GEO_MANAGER']).read_text(), old)
@@ -343,14 +356,14 @@ fi
         self.installed_pair('1.3.0')
         service = self.legacy_service()
         fixture = SOURCE.parent / 'tests' / 'fixtures' / 'self_update_1_3.sh'
-        self.remote_version('1.4.1')
+        self.remote_version(CURRENT)
         result = self.run_function('source "' + str(fixture) + '"; self_update')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('--update', service.read_text())
         result = subprocess.run(['bash', self.env['V2BX_GEO_MANAGER'], 'version'],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('1.4.1', result.stdout)
+        self.assertIn(CURRENT, result.stdout)
         self.assertIn('--scheduled-update', service.read_text())
         self.assertEqual(self.calls.read_text(), 'daemon-reload\n')
         self.assertEqual((self.root / 'downloads').read_text().splitlines(), [
@@ -397,6 +410,8 @@ fi
         self.assertIn('TimeoutStartSec=2h', service.read_text())
         self.assertIn('Environment="V2BX_GEO_STATE_DIR=' + str(self.root / 'state') + '"', service.read_text())
         self.assertIn('04:00:00 Asia/Shanghai', timer.read_text())
+        if shutil.which('systemd-analyze') is None:
+            return
         verified = subprocess.run(['systemd-analyze', 'verify', str(service), str(timer)],
                                   capture_output=True, text=True, timeout=15)
         self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
@@ -446,10 +461,6 @@ exec /usr/bin/mv "$@"
                 self.assertNotEqual(self.run_function(action).returncode, 0)
         self.assertFalse(self.calls.exists())
         self.assertTrue(Path(self.env['V2BX_GEO_MANAGER']).exists())
-
-    def assert_originals(self):
-        for name, data in self.old.items():
-            self.assertEqual((self.geo / name).read_bytes(), data)
 
     def test_success_and_backup(self):
         result = self.update()
@@ -623,6 +634,241 @@ exec /usr/bin/install "$@"
         self.assertIn('回滚未完成', result.stdout)
         self.assertEqual(self.calls.read_text().count('restart V2bX.service'), 1)
         self.assertTrue((self.root / 'backup' / 'geoip.dat.previous').exists())
+
+
+class OpenRCTests(Harness):
+    """Alpine/OpenRC：rc-service、rc-update 与 crond 均为模拟，crontab 写入临时目录。"""
+    INIT = 'openrc'
+
+    def setUp(self):
+        super().setUp()
+        self.env.pop('V2BX_SERVICE', None)
+        self.crontab = self.root / 'crontabs' / 'root'
+        self.mock('systemctl', '#!/bin/sh\necho "systemctl $*" >> "$TEST_ROOT/calls"\nexit 1\n')
+        self.mock('rc-service', """#!/bin/sh
+echo "rc-service $*" >> "$TEST_ROOT/calls"
+case $2 in start|restart) [ -e /proc/$$/fd/9 ] && echo "fd9-leak $*" >> "$TEST_ROOT/calls" ;; esac
+if [ "$1" = -e ]; then
+  for name in ${RC_EXISTS:-V2bX crond}; do [ "$name" = "$2" ] && exit 0; done
+  exit 1
+fi
+svc=$1; action=$2
+if [ "$svc" = crond ]; then
+  case $action in
+    status) [ -f "$TEST_ROOT/crond-running" ] || [ "${CROND_STOPPED:-0}" != 1 ] ;;
+    start) touch "$TEST_ROOT/crond-running" ;;
+  esac
+  exit $?
+fi
+case $action in
+  status)
+    if [ "${DIE_AFTER_RESTART:-0}" = 1 ] && [ -f "$TEST_ROOT/restarted" ]; then exit 32; fi
+    [ "${INACTIVE:-0}" != 1 ] ;;
+  restart)
+    if [ "${DIE_AFTER_RESTART:-0}" = 1 ]; then touch "$TEST_ROOT/restarted"; fi
+    if [ "${FAIL_RESTART:-0}" = 1 ] && [ ! -f "$TEST_ROOT/restarted" ]; then
+      touch "$TEST_ROOT/restarted"; exit 1
+    fi ;;
+esac
+""")
+        self.mock('rc-update', """#!/bin/sh
+echo "rc-update $*" >> "$TEST_ROOT/calls"
+levels="$TEST_ROOT/runlevels"
+[ -f "$levels" ] || printf '%s\\n' "${RC_LEVELS:-V2bX crond}" | tr ' ' '\\n' > "$levels"
+case $1 in
+  show) while read -r name; do [ -n "$name" ] && printf '%20s | default\\n' "$name"; done < "$levels"; printf '%20s |\\n' unused ;;
+  add) echo "$2" >> "$levels" ;;
+esac
+""")
+
+    def calls_text(self):
+        return self.calls.read_text() if self.calls.exists() else ''
+
+    def install(self, **env):
+        return self.run_function('install_dependencies() { return 0; }; script_path="$2"; install_geo', **env)
+
+    def cron_line(self):
+        lines = [l for l in self.crontab.read_text().splitlines() if '# v2bx-geo-update' in l]
+        self.assertEqual(len(lines), 1, self.crontab.read_text())
+        return lines[0]
+
+    def test_detects_lowercase_service_and_strips_systemd_suffix(self):
+        result = self.run_function('echo "[$V2BX_SERVICE]"', RC_EXISTS='v2bx crond')
+        self.assertIn('[v2bx]', result.stdout)
+        result = self.run_function('echo "[$V2BX_SERVICE]"')
+        self.assertIn('[V2bX]', result.stdout)
+        result = self.run_function('echo "[$V2BX_SERVICE]"', V2BX_SERVICE='V2bX.service')
+        self.assertIn('[V2bX]', result.stdout)
+
+    def test_invalid_init_override_is_rejected(self):
+        result = self.run_function('update_geo', V2BX_GEO_INIT='upstart')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('V2BX_GEO_INIT', result.stdout)
+        self.assert_originals()
+
+    def test_update_restarts_with_rc_service(self):
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls_text()
+        self.assertEqual(calls.count('rc-service V2bX restart'), 1)
+        self.assertNotIn('systemctl', calls)
+        self.assertNotIn('fd9-leak', calls)
+        self.assertEqual((self.geo / 'geoip.dat').read_bytes(), b'new-geoip.dat' * 300)
+
+    def test_restart_failure_rolls_back(self):
+        result = self.update(FAIL_RESTART='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_originals()
+        self.assertEqual(self.calls_text().count('rc-service V2bX restart'), 2)
+
+    def test_crash_after_restart_is_detected(self):
+        result = self.update(DIE_AFTER_RESTART='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_originals()
+        self.assertEqual(self.state()['result'], 'recovery_failed')
+
+    def test_inactive_service_stays_stopped(self):
+        self.assertEqual(self.update(INACTIVE='1').returncode, 0)
+        self.assertNotIn('restart', self.calls_text())
+
+    def test_service_enabled_parses_rc_update(self):
+        result = self.run_function('service_enabled V2bX && echo yes1; service_enabled V2b || echo no1; '
+                                   'service_enabled unused || echo no2', RC_LEVELS='V2bX-extra V2bX')
+        self.assertIn('yes1', result.stdout)
+        self.assertIn('no1', result.stdout)
+        self.assertIn('no2', result.stdout)
+
+    def test_install_writes_cron_entry_and_keeps_existing_jobs(self):
+        self.crontab.parent.mkdir()
+        self.crontab.write_text('0 2 * * * run-parts /etc/periodic/daily\n')
+        self.crontab.chmod(0o600)
+        result = self.install(CROND_STOPPED='1', RC_LEVELS='V2bX')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = self.crontab.read_text()
+        self.assertTrue(text.startswith('0 2 * * * run-parts /etc/periodic/daily\n'))
+        line = self.cron_line()
+        self.assertTrue(line.startswith('*/5 * * * * env '))
+        self.assertIn("'V2BX_SERVICE=V2bX'", line)
+        self.assertIn('--cron-tick', line)
+        self.assertEqual(self.crontab.stat().st_mode & 0o777, 0o600)
+        self.assertIn('root', (self.crontab.parent / 'cron.update').read_text())
+        calls = self.calls_text()
+        self.assertIn('rc-update add crond default', calls)
+        self.assertIn('rc-service crond start', calls)
+        self.assertNotIn('systemctl', calls)
+        self.assertNotIn('fd9-leak', calls)
+        self.assertEqual(self.state()['result'], 'updated')
+        self.assertTrue((self.root / 'state' / 'scheduled').exists())
+        self.assertFalse((self.root / 'units').exists())
+        again = self.install()
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.cron_line()
+
+    def test_install_without_crond_fails_before_changing_anything(self):
+        self.mock('apk', '#!/bin/sh\nexit 1\n')
+        result = self.install(RC_EXISTS='V2bX')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('crond', result.stdout)
+        self.assertFalse(self.crontab.exists())
+        self.assertFalse(Path(self.env['V2BX_GEO_MANAGER']).exists())
+        self.assert_originals()
+
+    def test_install_quotes_paths_and_rejects_percent(self):
+        result = self.install(V2BX_GEO_UPDATER=str(self.root / "it's here" / 'updater'))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("'" + str(self.root) + "/it'\\''s here/updater'", self.cron_line())
+        self.crontab.unlink()
+        result = self.install(V2BX_DIR=str(self.geo) + '/../geo', V2BX_GEO_STATE_DIR=str(self.root / '100%'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.crontab.exists())
+
+    def test_scheduled_due_uses_beijing_four_am(self):
+        import datetime
+        cst = datetime.timezone(datetime.timedelta(hours=8))
+        def ts(*args):
+            return int(datetime.datetime(*args, tzinfo=cst).timestamp())
+        cases = [((2026, 11, 5, 3, 59, 59), (2026, 11, 4, 4)), ((2026, 11, 5, 4, 0, 0), (2026, 11, 5, 4)),
+                 ((2026, 11, 5, 23, 59, 0), (2026, 11, 5, 4)), ((2026, 11, 6, 0, 1, 0), (2026, 11, 5, 4))]
+        for now, due in cases:
+            with self.subTest(now=now):
+                result = self.run_function(f'scheduled_due {ts(*now)}', TZ='America/Los_Angeles')
+                self.assertEqual(result.stdout.strip(), str(ts(*due)))
+
+    def test_cron_tick_runs_once_per_day_and_catches_up(self):
+        (self.root / 'crontabs').mkdir()
+        self.crontab.write_text('*/5 * * * * true # v2bx-geo-update\n')
+        result = self.run_function('cron_tick')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.state()['result'], 'updated')
+        (self.root / 'downloads').unlink()
+        self.assertEqual(self.run_function('cron_tick').returncode, 0)
+        self.assertFalse((self.root / 'downloads').exists())
+        (self.root / 'state' / 'scheduled').write_text('1\n')
+        self.assertEqual(self.run_function('cron_tick').returncode, 0)
+        self.assertTrue((self.root / 'downloads').exists())
+
+    def test_cron_tick_skips_when_uninstalled(self):
+        self.assertEqual(self.run_function('cron_tick').returncode, 0)
+        self.assertFalse((self.root / 'downloads').exists())
+
+    @unittest.skipUnless(os.geteuid() == 0, 'cron command runs the installed updater as root')
+    def test_installed_cron_command_runs_through_sh(self):
+        self.assertEqual(self.install().returncode, 0)
+        command = self.cron_line().split(None, 5)[5]
+        (self.root / 'downloads').unlink()
+        env = dict(self.env)
+        for key in list(env):
+            if key.startswith('V2BX_'):
+                del env[key]
+        subprocess.run(['sh', '-c', command], env=env, check=True, timeout=15)
+        self.assertFalse((self.root / 'downloads').exists())
+        (self.root / 'state' / 'scheduled').write_text('0\n')
+        (self.geo / 'geoip.dat').write_bytes(b'stale')
+        subprocess.run(['sh', '-c', command], env=env, check=True, timeout=15)
+        self.assertEqual((self.geo / 'geoip.dat').read_bytes(), b'new-geoip.dat' * 300)
+
+    def test_uninstall_removes_only_own_entry(self):
+        self.assertEqual(self.install().returncode, 0)
+        with self.crontab.open('a') as f:
+            f.write('0 3 * * * /usr/local/bin/other-job\n')
+        result = self.run_function('uninstall_geo')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.crontab.read_text(), '0 3 * * * /usr/local/bin/other-job\n')
+        self.assertFalse(Path(self.env['V2BX_GEO_MANAGER']).exists())
+        self.assertTrue((self.root / 'state' / 'status').exists())
+        self.assertNotIn('crond stop', self.calls_text())
+
+    def test_reload_restores_missing_entry_and_keeps_existing(self):
+        (self.root / 'crontabs').mkdir()
+        self.crontab.write_text('0 3 * * * other\n')
+        self.assertEqual(self.run_function('reload_timer').returncode, 0)
+        line = self.cron_line()
+        self.assertTrue(self.crontab.read_text().startswith('0 3 * * * other\n'))
+        self.crontab.write_text('*/5 * * * * custom-kept # v2bx-geo-update\n')
+        self.assertEqual(self.run_function('reload_timer').returncode, 0)
+        self.assertEqual(self.cron_line(), '*/5 * * * * custom-kept # v2bx-geo-update')
+        self.assertNotEqual(line, self.cron_line())
+
+    def test_status_reports_openrc_schedule(self):
+        self.assertEqual(self.install().returncode, 0)
+        result = self.run_function('show_status')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('服务管理：OpenRC', result.stdout)
+        self.assertIn('Geo 定时任务：运行中', result.stdout)
+        self.assertIn('Geo 开机自启：是', result.stdout)
+        self.assertIn('上次结果：成功，Geo 文件已更新', result.stdout)
+        self.assertRegex(result.stdout, r'下次执行：\d{4}-\d{2}-\d{2} 04:00:00 北京时间')
+        self.assertNotIn('systemctl', self.calls_text())
+
+    def test_self_update_keeps_crontab(self):
+        self.assertEqual(self.install().returncode, 0)
+        before = self.crontab.read_text()
+        self.remote_version(NEWER)
+        result = self.run_function('self_update')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"VERSION='{NEWER}'", Path(self.env['V2BX_GEO_MANAGER']).read_text())
+        self.assertEqual(self.crontab.read_text(), before)
+        self.assertNotIn('systemctl', self.calls_text())
 
 
 if __name__ == '__main__':
