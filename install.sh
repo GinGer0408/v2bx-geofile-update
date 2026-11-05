@@ -434,7 +434,7 @@ update_geo_locked() (
   last_result=running
   save_state || return 1
   # EXIT trap 调用；ShellCheck 无法跟踪间接调用。
-  # shellcheck disable=SC2317
+  # shellcheck disable=SC2317,SC2329
   cleanup() {
     local code=$?
     trap - EXIT INT TERM HUP
@@ -516,7 +516,7 @@ update_geo_locked() (
   fi
 
   # 由 EXIT trap 在提交失败或收到信号时调用。
-  # shellcheck disable=SC2317
+  # shellcheck disable=SC2317,SC2329
   rollback() {
     local failed=0
     transaction_pending=0
@@ -586,7 +586,7 @@ install_script_pair() (
   pair_pending=0
   pair_recovery_failed=0
   updater_exists=0 manager_exists=0
-  # shellcheck disable=SC2317
+  # shellcheck disable=SC2317,SC2329
   cleanup_pair() {
     local code=$?
     trap - EXIT INT TERM HUP
