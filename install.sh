@@ -20,7 +20,7 @@ CRONTAB_PATH=${V2BX_GEO_CRONTAB:-/etc/crontabs/root}
 INIT_SYSTEM=${V2BX_GEO_INIT:-}
 CRON_MARK='# v2bx-geo-update'
 SCRIPT_URL='https://raw.githubusercontent.com/GinGer0408/v2bx-geofile-update/main/install.sh'
-VERSION='1.5.0'
+VERSION='1.5.1'
 GEOIP_URL='https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat'
 
 log() {
@@ -716,6 +716,20 @@ self_update() (
     --connect-timeout 20 --max-time 120 --silent --show-error \
     -o "${temp_dir}/install.sh" "${SCRIPT_URL}" || {
     log '脚本下载失败，保留当前版本。'; return 1;
+  }
+  curl -fL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 5 \
+    --connect-timeout 20 --max-time 60 --silent --show-error \
+    -o "${temp_dir}/install.sh.sha256" "${SCRIPT_URL}.sha256" || {
+    log '未获取到远程脚本 SHA-256 校验文件，拒绝无校验自更新，保留当前版本。'; return 1;
+  }
+  local expected_sha actual_sha
+  expected_sha=$(awk 'NR==1 {print $1}' "${temp_dir}/install.sh.sha256")
+  [[ ${expected_sha} =~ ^[0-9a-fA-F]{64}$ ]] || {
+    log '远程脚本 SHA-256 校验文件格式无效，保留当前版本。'; return 1;
+  }
+  actual_sha=$(sha256sum "${temp_dir}/install.sh" | awk '{print $1}')
+  [[ ${actual_sha,,} == "${expected_sha,,}" ]] || {
+    log '新版脚本 SHA-256 校验不匹配，拒绝更新并保留当前版本。'; return 1;
   }
   # 只静态检查下载内容；校验完成前不执行远程脚本。
   bash -n "${temp_dir}/install.sh" || { log '新版脚本语法检查失败，保留当前版本。'; return 1; }
