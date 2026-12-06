@@ -59,6 +59,13 @@ if os.environ.get('FAIL_DOWNLOAD') == name:
 if name == 'install.sh':
     out.write_bytes((pathlib.Path(os.environ['TEST_ROOT']) / 'remote.sh').read_bytes())
     sys.exit(0)
+if name == 'install.sh.sha256':
+    if os.environ.get('BAD_SCRIPT_SHA'):
+        out.write_text('0' * 64 + '  install.sh\\n')
+    else:
+        body = (pathlib.Path(os.environ['TEST_ROOT']) / 'remote.sh').read_bytes()
+        out.write_text(hashlib.sha256(body).hexdigest() + '  install.sh\\n')
+    sys.exit(0)
 assert '/releases/download/202610152206/' in a[-1], 'release must be pinned'
 base = name.removesuffix('.sha256sum')
 data = (('new-' + base) * 300).encode()
@@ -253,6 +260,15 @@ class UpdaterTests(Harness):
         old = self.installed_pair()
         self.assertNotEqual(self.run_function('self_update', FAIL_DOWNLOAD='install.sh').returncode, 0)
         self.assertEqual(Path(self.env['V2BX_GEO_MANAGER']).read_text(), old)
+
+    def test_self_update_requires_matching_script_checksum(self):
+        old = self.installed_pair()
+        self.remote_version(NEWER)
+        for env in ({'FAIL_DOWNLOAD': 'install.sh.sha256'}, {'BAD_SCRIPT_SHA': '1'}):
+            with self.subTest(env=env):
+                self.assertNotEqual(self.run_function('self_update', **env).returncode, 0)
+                for key in ('V2BX_GEO_UPDATER', 'V2BX_GEO_MANAGER'):
+                    self.assertEqual(Path(self.env[key]).read_text(), old)
 
     def test_self_update_second_replace_failure_restores_both(self):
         old = self.installed_pair()
